@@ -9,6 +9,8 @@ Every platform scraper imports from this module:
 - existing_keys()         -- set of dedup keys for fast membership checks
 - is_duplicate()          -- check one review against the key set
 - save_review()           -- append a review to reviews.csv if it's new
+- find_bad_dates()        -- FAIL-LOUD guard: reviews without a usable date
+- find_tour_problems()    -- FAIL-LOUD guard: tours that yielded nothing
 
 A review is identified by (platform, tour_name, reviewer_name, review_date),
 lowercased and stripped. Review text is deliberately excluded from the key:
@@ -18,6 +20,7 @@ platforms often truncate or reflow the same review between visits.
 import asyncio
 import csv
 import random
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -68,6 +71,61 @@ async def retry(coro_factory, attempts: int = 3, base_delay: float = 2.0):
                 print(f"    Attempt {attempt}/{attempts} failed ({exc}); retrying in {delay:.1f}s")
                 await asyncio.sleep(delay)
     raise last_exc
+
+
+# ---------------------------------------------------------------------------
+# Fail-loud guards
+#
+# A scraper that parses garbage must never look like a success: the dashboard
+# silently drops rows without a parseable review_date, and a blank date also
+# breaks the dedup key. Messages carry counts and tour titles only, never
+# reviewer names (CI logs are public).
+# ---------------------------------------------------------------------------
+
+_STORED_DATE_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])(-\d{2})?$")
+
+
+def find_bad_dates(reviews: list) -> list:
+    """One message per tour holding reviews whose date isn't YYYY-MM[-DD].
+
+    Call it BEFORE saving: if it returns anything, save nothing.
+    """
+    bad: dict = {}
+    for r in reviews:
+        if not _STORED_DATE_RE.match(str(r.get("review_date", "")).strip()):
+            bad[r["tour_name"]] = bad.get(r["tour_name"], 0) + 1
+    return [f"{tour}: {n} review(s) without a usable date" for tour, n in bad.items()]
+
+
+def find_tour_problems(platform: str, counts: dict, existing: pd.DataFrame) -> tuple:
+    """Compare this run's ``{tour_title: reviews parsed}`` with what's on file.
+
+    Returns ``(failures, warnings)``:
+    - failure: no tour found at all, or a tour we already hold reviews for
+      parsed zero this time (selectors probably drifted).
+    - warning: a brand-new tour with no reviews yet, or a known tour that is
+      no longer listed (delisted or renamed).
+    """
+    if not counts:
+        return [f"{platform}: no tours found"], []
+    known = set(existing.loc[existing["platform"] == platform, "tour_name"])
+    failures, warnings = [], []
+    for tour, n in counts.items():
+        if n == 0 and tour in known:
+            failures.append(f"{tour}: parsed 0 reviews")
+        elif n == 0:
+            warnings.append(f"{tour}: new tour with no reviews yet")
+    warnings += [f"{tour}: on file but not listed on {platform} anymore"
+                 for tour in sorted(known - set(counts))]
+    return failures, warnings
+
+
+def report_problems(failures: list, warnings: list) -> None:
+    """Print problems; the ``::`` prefixes surface them on the Actions run page."""
+    for w in warnings:
+        print(f"::warning::{w}")
+    for f in failures:
+        print(f"::error::{f}")
 
 
 # ---------------------------------------------------------------------------

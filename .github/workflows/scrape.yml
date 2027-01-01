@@ -36,12 +36,17 @@ jobs:
 
       # GetYourGuide is intentionally excluded — it requires headed real Chrome
       # (Cloudflare 403s headless) and cannot run in CI. Run it from a desktop.
+      # Each scraper exits non-zero when its data looks wrong. Run both anyway, so
+      # one broken platform doesn't block the other; the last step fails the run.
       - name: Run scrapers (freetour + guruwalk only)
+        id: scrape
         env:
           CI: "true"
         run: |
-          python scrapers/freetour_scraper.py
-          python scrapers/guruwalk_scraper.py
+          failed=""
+          python scrapers/freetour_scraper.py || failed="$failed freetour"
+          python scrapers/guruwalk_scraper.py || failed="$failed guruwalk"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push new data
         run: |
@@ -55,3 +60,9 @@ jobs:
             git pull --rebase origin main
             git push origin main
           fi
+
+      - name: Fail the run if any scraper failed
+        if: steps.scrape.outputs.failed != ''
+        run: |
+          echo "::error::Scrapers failed:${{ steps.scrape.outputs.failed }}"
+          exit 1

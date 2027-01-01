@@ -13,6 +13,7 @@ or under pytest:
     pytest tests/test_gyg_parser.py
 """
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -71,6 +72,41 @@ def test_parse_review_date_helper():
     assert gyg._parse_review_date("November 8, 2026 - Verified booking") == "2026-11-08"
     assert gyg._parse_review_date("October 30, 2026 - Verified booking") == "2026-10-30"
     assert gyg._parse_review_date("not a date") == ""
+
+
+def _with_date_lines(new_line, drop_iso=False):
+    """The fixture with every visible date line replaced, as GYG's A/B test does."""
+    data = copy.deepcopy(FIXTURE)
+
+    def walk(node):
+        if isinstance(node, dict):
+            if str(node.get("text", "")).endswith(" - Verified booking"):
+                node["text"] = new_line
+            if drop_iso and isinstance(node.get("properties"), dict):
+                node["properties"].pop("review_date", None)
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(data)
+    return gyg.parse_reviews(data)
+
+
+def test_every_date_line_variant_gives_the_same_reviews():
+    # 2026-12-12: month-only and relative lines stored 460 rows with no date,
+    # and leaked the date line into the body of rating-only reviews.
+    for line in ("November 2026", "2 weeks ago", "1 day ago", "Last month"):
+        assert _with_date_lines(f"{line} - Verified booking") == _parsed(), line
+
+
+def test_without_iso_date_falls_back_to_full_line_only():
+    full = _with_date_lines("November 8, 2026 - Verified booking", drop_iso=True)
+    assert {r["date"] for r in full.values()} == {"2026-11-08"}
+    # No usable date at all must surface as '' (the fail-loud guard rejects it).
+    vague = _with_date_lines("2 weeks ago - Verified booking", drop_iso=True)
+    assert {r["date"] for r in vague.values()} == {""}
 
 
 def test_output_shape_matches_save_contract():

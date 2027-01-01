@@ -73,9 +73,11 @@ from playwright.async_api import async_playwright
 from base_scraper import (
     _key,
     existing_keys,
+    find_bad_dates,
     is_duplicate,
     load_existing_reviews,
     polite_delay,
+    report_problems,
     retry,
     save_review,
 )
@@ -231,11 +233,16 @@ class SilentZeroError(RuntimeError):
 #   - rating  = number of FILLED star icons (compact-star coloured
 #               ``decorative-guiding-red``; empty stars are ``surface-secondary``)
 #   - author  = "<name> – <country>" textAtom (sibling "-0-text" of the date)
-#   - date    = "Month DD, YYYY - Verified booking" textAtom -> ISO day
+#   - date    = ``review_date`` (ISO timestamp) in the card's tracking event,
+#               matched by ``review_id``. The visible "<date> - Verified booking"
+#               textAtom is only a fallback: GYG varies it by session between
+#               "November 8, 2026", "November 2026" and "2 weeks ago"
+#               (verified 2026-12-12), and only the first carries the day.
 #   - text    = the review-body textAtom (empty for rating-only reviews; GYG
 #               puts the full body in both the collapsed and expanded branches)
 _REVIEW_ID_RE = re.compile(r"review-review-list-(\d+)")
 _DATE_RE = re.compile(r"^[A-Z][a-zÀ-ÿ]+ \d{1,2}, \d{4}")
+_DATE_LINE_SUFFIX = " - Verified booking"
 _STAR_FILLED_COLOR = "decorative-guiding-red"
 _BODY_IGNORE = {"Was this helpful?"}
 
@@ -264,6 +271,23 @@ def _parse_review_date(text: str) -> str:
         return ""
 
 
+def _iso_review_dates(node, out: dict = None) -> dict:
+    """``{reviewId: 'YYYY-MM-DD'}`` from the cards' tracking events."""
+    out = {} if out is None else out
+    if isinstance(node, dict):
+        props = node.get("properties")
+        if isinstance(props, dict) and props.get("review_id"):
+            day = str(props.get("review_date") or "")[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+                out[str(props["review_id"])] = day
+        for v in node.values():
+            _iso_review_dates(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _iso_review_dates(v, out)
+    return out
+
+
 def parse_reviews(data) -> dict:
     """Extract ``{reviewId: {rating, name, date, text}}`` from a blocks response.
 
@@ -276,6 +300,7 @@ def parse_reviews(data) -> dict:
         if m:
             groups.setdefault(m.group(1), []).append(b)
 
+    iso_dates = _iso_review_dates(data)
     reviews: dict = {}
     for rid, blocks in groups.items():
         rating = sum(
@@ -291,10 +316,11 @@ def parse_reviews(data) -> dict:
             if b.get("type") == "textAtom" and (b.get("text") or "").strip()
         ]
 
-        # date line (e.g. "November 8, 2026 - Verified booking")
+        # date line, in any of its variants ("November 8, 2026 - Verified
+        # booking", "2 weeks ago - Verified booking"); it also anchors the author.
         date_id = date_text = ""
         for bid, t in texts:
-            if _DATE_RE.match(t.strip()):
+            if t.strip().endswith(_DATE_LINE_SUFFIX) or _DATE_RE.match(t.strip()):
                 date_id, date_text = bid, t.strip()
                 break
 
@@ -323,7 +349,7 @@ def parse_reviews(data) -> dict:
         reviews[rid] = {
             "rating": rating,
             "name": name,
-            "date": _parse_review_date(date_text) if date_text else "",
+            "date": iso_dates.get(rid) or _parse_review_date(date_text),
             "text": text,
         }
     return reviews
@@ -413,10 +439,13 @@ async def scrape_activity_reviews(page, headers: dict, title: str, url: str, act
     print(f"  {url}")
     resp = await retry(lambda: page.goto(url, wait_until="domcontentloaded", timeout=60_000))
     await page.wait_for_timeout(3_000)
-    if (resp is not None and resp.status >= 400) or "Error" in (await page.title()):
-        status = resp.status if resp is not None else "?"
+    status = resp.status if resp is not None else None
+    if status in (404, 410):
         print(f"  Activity page gone (HTTP {status}) -- delisted; skipping.")
         return []
+    if (status or 0) >= 400 or "Error" in (await page.title()):
+        # e.g. a Cloudflare 403: blocked, not delisted, so it must not be skipped.
+        raise RuntimeError(f"activity page blocked or broken (HTTP {status})")
 
     # Scroll so the app fires its own blocks POST -- the request handler in
     # scrape() harvests the headers we need to forward.
@@ -428,8 +457,7 @@ async def scrape_activity_reviews(page, headers: dict, title: str, url: str, act
             break
         await page.wait_for_timeout(500)
     if not headers:
-        print("  Never observed a blocks POST -- cannot derive headers; skipping.")
-        return []
+        raise RuntimeError("never observed a blocks POST -- cannot derive headers")
 
     # Small settle after header capture before firing the seed.
     await page.wait_for_timeout(2_500)
@@ -596,6 +624,12 @@ async def main() -> None:
 
     reviews, failures = await scrape()
 
+    bad_dates = find_bad_dates(reviews)
+    if bad_dates or not reviews:
+        report_problems(failures + (bad_dates or ["getyourguide: parsed 0 reviews in total"]), [])
+        print("\nFAIL: unusable scrape, nothing was saved.")
+        sys.exit(1)
+
     # Tally parsed + new/duplicate per tour. A dry run computes the split
     # against the existing keys WITHOUT writing anything to reviews.csv.
     per_tour: dict = {}
@@ -627,7 +661,7 @@ async def main() -> None:
     print(f"  Duplicates skipped: {len(reviews) - new_count}")
 
     if failures:
-        print("\nFAIL: tours advertised reviews but parsed zero:")
+        print("\nFAIL: tours that could not be scraped (the good reviews were saved):")
         for f in failures:
             print(f"   - {f}")
         print("\nExiting non-zero so this never looks like a successful empty scrape.")

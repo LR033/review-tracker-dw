@@ -39,8 +39,11 @@ from playwright.async_api import async_playwright
 
 from base_scraper import (
     existing_keys,
+    find_bad_dates,
+    find_tour_problems,
     load_existing_reviews,
     polite_delay,
+    report_problems,
     retry,
     save_review,
 )
@@ -217,9 +220,15 @@ async def scrape_tour_reviews(page, title: str, url: str) -> list:
     return reviews
 
 
-async def scrape() -> list:
-    """Scrape reviews for every Discover Walks tour on freetour.com/paris."""
-    all_reviews = []
+async def scrape() -> tuple:
+    """Scrape reviews for every Discover Walks tour on freetour.com/paris.
+
+    Returns ``(reviews, counts, errors)``: ``counts`` is reviews parsed per tour,
+    ``errors`` the tours that could not be loaded at all.
+    """
+    all_reviews: list = []
+    counts: dict = {}
+    errors: list = []
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         context = await browser.new_context(
@@ -236,12 +245,16 @@ async def scrape() -> list:
         for title, url in tours:
             await polite_delay()
             try:
-                all_reviews.extend(await scrape_tour_reviews(page, title, url))
+                reviews = await scrape_tour_reviews(page, title, url)
+                counts[title] = len(reviews)
+                all_reviews.extend(reviews)
             except Exception as exc:
                 print(f"  Skipping tour after repeated failures: {exc}")
+                counts[title] = -1  # listed, but not scraped
+                errors.append(f"{title}: could not be scraped")
 
         await browser.close()
-    return all_reviews
+    return all_reviews, counts, errors
 
 
 async def main() -> None:
@@ -253,13 +266,24 @@ async def main() -> None:
     keys = existing_keys(existing)
     print(f"Existing reviews on file: {len(existing)}")
 
-    reviews = await scrape()
+    reviews, counts, errors = await scrape()
+
+    bad_dates = find_bad_dates(reviews)
+    failures, warnings = find_tour_problems(PLATFORM, counts, existing)
+    failures += errors + bad_dates
+    report_problems(failures, warnings)
+    if bad_dates:
+        print("\nFAIL: unusable dates, nothing was saved.")
+        sys.exit(1)
 
     new_count = sum(1 for r in reviews if save_review(r, keys))
     print("\n--- Summary ---")
     print(f"  Reviews scraped: {len(reviews)}")
     print(f"  New reviews saved: {new_count}")
     print(f"  Duplicates skipped: {len(reviews) - new_count}")
+    if failures:
+        print("\nFAIL: some tours were not scraped (the good reviews were saved).")
+        sys.exit(1)
     print("\nDone.")
 
 
